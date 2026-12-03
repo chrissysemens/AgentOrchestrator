@@ -1,13 +1,13 @@
 ---
 name: grill-me
-description: Challenge and clarify GitHub issue requirements with the human before producing a reviewable Software Implementation Plan (SIP). Use before implementation and whenever material requirements change. Tool-neutral: works in an interactive chat or through the Agent Foundry planner.
+description: Challenge and clarify GitHub issue requirements with the human before producing a reviewable Software Implementation Plan (SIP). Use before implementation and whenever material requirements change. Tool-neutral: works in an interactive chat or through the Agent Orchestrator planner.
 ---
 
 # Grill Me — Pre-Development Requirements Review
 
 ## Purpose
 
-Prevent avoidable rework and premature implementation. Work with the human through whichever channel is in use: an interactive chat session, or Agent Foundry's planning workflow, where questions are recorded and the human answers them through the Foundry CLI. Do not create another agent, service, pipeline or chat interface.
+Prevent avoidable rework and premature implementation. Work with the human through whichever channel is in use: an interactive chat session, or Agent Orchestrator's planning workflow, where questions are recorded and the human answers them through the Orchestrator CLI. Do not create another agent, service, pipeline or chat interface.
 
 The outcome is a clear, testable **Software Implementation Plan (SIP)** for explicit human review. The SIP is the contract between the human, developer and independent Oracle.
 
@@ -46,7 +46,7 @@ If there are no material questions, say so and proceed to the SIP.
 
 ## Phase 4 — Produce the SIP
 
-Once sufficiently clear, create or update a Markdown SIP **inside the open product repository**, not inside Agent Foundry.
+Once sufficiently clear, create or update a Markdown SIP **inside the open product repository**, not inside Agent Orchestrator.
 
 Use the product repository's SIP template if present. Otherwise use `docs/plans/<issue-number>-<issue-slug>.md`, or `docs/plans/unticketed-<task-slug>.md` for unticketed work. Use a short lowercase hyphenated slug; update the same plan rather than duplicating it.
 
@@ -77,9 +77,9 @@ Do not infer full-plan approval from silence, interview answers or general agree
 
 Ask for explicit human approval of the complete, specific SIP revision. An agent cannot authorize its own plan.
 
-**A chat message or a SIP marked Approved is not sufficient independently authenticated approval evidence.** The eventual Agent Foundry approval mechanism must verify the authorized human and exact SIP revision before implementation is allowed. Until that verification is available, treat the SIP as reviewed but **not authorized for automated implementation**.
+**A chat message or a SIP marked Approved is not sufficient independently authenticated approval evidence.** The eventual Agent Orchestrator approval mechanism must verify the authorized human and exact SIP revision before implementation is allowed. Until that verification is available, treat the SIP as reviewed but **not authorized for automated implementation**.
 
-For the initial foundry-pilot milestone, **stop after producing and presenting the SIP for review**. Do not start coding, invoke a developer or Oracle, create an implementation PR, or merge.
+**Stop after producing and presenting the SIP for review**. Do not start coding, invoke a developer or Oracle, create an implementation PR, or merge.
 
 ## Phase 7 — Future developer handoff (outside the first pilot)
 
@@ -89,7 +89,7 @@ If material requirements change, stop affected implementation, revise the SIP an
 
 ## Restrictions
 
-During Grill Me, do not implement code, configuration, skills or instructions; do not create a PR; do not expand scope, invent decisions or approvals, or introduce a separate service. Creating and updating the SIP Markdown document is allowed. When run by the Agent Foundry planner, you have read-only tools: return the SIP Markdown in your response and Foundry stores it as an immutable artifact.
+During Grill Me, do not implement code, configuration, skills or instructions; do not create a PR; do not expand scope, invent decisions or approvals, or introduce a separate service. Creating and updating the SIP Markdown document is allowed. When run by the Agent Orchestrator planner, you have read-only tools: return the SIP Markdown in your response and the Orchestrator stores it as an immutable artifact.
 
 ## Communication style
 

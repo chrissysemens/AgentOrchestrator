@@ -1,10 +1,10 @@
 # Operator guide
 
-Agent Foundry takes one GitHub issue to one reviewed, human-accepted pull request, with two human decisions on the way: **the owner approves the exact plan (SIP)**, and **the owner accepts and merges the result**. AI agents plan, implement and review; they never approve, accept or merge.
+Agent Orchestrator takes one GitHub issue to one reviewed, human-accepted pull request, with two human decisions on the way: **the owner approves the exact plan (SIP)**, and **the owner accepts and merges the result**. AI agents plan, implement and review; they never approve, accept or merge.
 
 **What it is:** a supervised, single-host, pilot-grade MVP (v1.0.0). One CLI, run by an unprivileged operator user, on a Linux host prepared as in [ONBOARDING.md](ONBOARDING.md).
 
-**What it is not:** an autonomous agent, a hosted service, a production approval system, or a merge bot. There is no dashboard, installer or GitHub App, and Foundry never merges, never takes a PR out of draft and never deploys.
+**What it is not:** an autonomous agent, a hosted service, a production approval system, or a merge bot. There is no dashboard, installer or GitHub App, and the Orchestrator never merges, never takes a PR out of draft and never deploys.
 
 **Supported platform:** Linux with systemd and sudo, GitHub and GitHub Actions, Claude Code (2.1.333 pinned for the sandboxed implementer and Oracle; 2.1 or later for the planner), Node.js 24.
 
@@ -20,7 +20,7 @@ This page is the whole lifecycle in one place. Each step links to the runbook wi
 | **Implementer** | Claude Code as `foundry-agent` in a sandbox, no Git, no token                       | writes the code                                                                                                                                                                     |
 | **Oracle**      | Claude Code as `foundry-oracle` in a sandbox, read-only, no token                   | reviews the exact commit against the SIP and CI                                                                                                                                     |
 
-Every command below runs from the Foundry repository as the operator, with the runtime read token:
+Every command below runs from the Orchestrator repository as the operator, with the runtime read token:
 
 ```sh
 export GITHUB_TOKEN="$(cat ~/.config/foundry/runtime-token)"
@@ -83,7 +83,7 @@ When the run reaches `AWAITING_APPROVAL`, `status` prints the SIP's file and SHA
    ```sh
    sudo -u foundry-signer /usr/local/bin/foundry-signer-cli capture-approval --signer-config /var/lib/foundry-signer/signer/signer.json OWNER/REPO N COMMENT-ID --sip-path docs/plans/N-SHORT-TITLE.md; sudo -k
    ```
-7. **Operator:** record the approval. Foundry verifies the signature, the comment and the SIP bytes again:
+7. **Operator:** record the approval. The Orchestrator verifies the signature, the comment and the SIP bytes again:
    ```sh
    npm run -s cli -- approve-sip RUN-ID 1 SIP-SHA256 --comment-id COMMENT-ID --git-sha MERGE-SHA --sip-path docs/plans/N-SHORT-TITLE.md --config "$CFG"
    ```
@@ -96,7 +96,7 @@ Detail: [Approval operations: Approving a SIP](APPROVAL-OPERATIONS.md#approving-
 npm run -s cli -- implement RUN-ID --config "$CFG"
 ```
 
-Foundry fetches the base, runs the implementer in the sandbox, runs the checks, commits as the machine user, pushes `foundry/RUN-ID` and opens **one draft PR**. If it is interrupted, run `implement` again; once the draft PR is recorded, continue with `review` instead (`implement` then refuses). Detail: [Implementation operations §5](IMPLEMENTATION-OPERATIONS.md#5-running-it).
+The Orchestrator fetches the base, runs the implementer in the sandbox, runs the checks, commits as the machine user, pushes `foundry/RUN-ID` and opens **one draft PR**. If it is interrupted, run `implement` again; once the draft PR is recorded, continue with `review` instead (`implement` then refuses). Detail: [Implementation operations §5](IMPLEMENTATION-OPERATIONS.md#5-running-it).
 
 ### 4. Review
 
@@ -104,7 +104,7 @@ Foundry fetches the base, runs the implementer in the sandbox, runs the checks, 
 npm run -s cli -- review RUN-ID --config "$CFG"
 ```
 
-Foundry reads the real CI for the exact head, runs the Oracle, posts its review on the PR, and on REJECT repairs the PR (at most three times) and reviews again. It stops at an Oracle ACCEPT, an escalation, or a transient stop (run it again). On ACCEPT it prints the exact ACCEPT line. Detail: [Oracle operations §5](ORACLE-OPERATIONS.md#5-running-review).
+The Orchestrator reads the real CI for the exact head, runs the Oracle, posts its review on the PR, and on REJECT repairs the PR (at most three times) and reviews again. It stops at an Oracle ACCEPT, an escalation, or a transient stop (run it again). On ACCEPT it prints the exact ACCEPT line. Detail: [Oracle operations §5](ORACLE-OPERATIONS.md#5-running-review).
 
 ### 5. Accept and merge
 
@@ -161,7 +161,7 @@ These are accepted for the supervised MVP. They are stated no more strongly than
 - **The operator is trusted.** The runtime runs as the operator user, so it is not a boundary against the operator's own shell, which holds the runtime read token and the machine user's broad classic `repo` token.
 - **The planner is isolated by tool restrictions only.** It runs as the operator user with read-only tools; CLI permissions are not an OS boundary. It can read ignored files in the checkout (for example caches), which `start` does not count as changes. ([Planning CLI: Planner isolation](PLANNING-CLI.md#planner-isolation))
 - **The checkout is checked, not locked.** Planning verifies the checkout's commit and cleanliness before each round, but does not lock it; changing it during a round is unsupported (see Troubleshooting).
-- **Single host.** Signer, runtime and sandboxes share one machine, separated by Unix users and file modes. Foundry provides no backup or recovery of the host or its state; the manual backup in [Approval operations](APPROVAL-OPERATIONS.md) is the owner's job.
+- **Single host.** Signer, runtime and sandboxes share one machine, separated by Unix users and file modes. The Orchestrator provides no backup or recovery of the host or its state; the manual backup in [Approval operations](APPROVAL-OPERATIONS.md) is the owner's job.
 - **No network isolation** for the implementer, the checks or the Oracle.
 - **Same AI provider** for implementer and Oracle; independence rests on separate users, logins and contexts, not a different model. Implementer-written content reaches the Oracle and can try to steer it.
 - **The Oracle's credential scan has gaps** (tokens refreshed more than once in a session; encodings the scan does not cover). ([Oracle operations](ORACLE-OPERATIONS.md#residual-risks))

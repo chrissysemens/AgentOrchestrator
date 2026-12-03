@@ -1,8 +1,8 @@
-# Agent Foundry
+# Agent Orchestrator
 
 **A supervised AI software-development workflow for GitHub repositories.**
 
-Agent Foundry takes one GitHub issue to one reviewed pull request. AI agents ask the clarifying questions, write the plan, write the code and review it. **A human approves the exact plan, accepts the result and merges it.** No agent can approve, accept or merge.
+Agent Orchestrator takes one GitHub issue to one reviewed pull request. AI agents ask the clarifying questions, write the plan, write the code and review it. **A human approves the exact plan, accepts the result and merges it.** No agent can approve, accept or merge.
 
 **Status: v1.0.0, a supervised MVP.** You run each step from the command line on a Linux host you prepare. It is single-host and pilot-grade, not an app you point at a repository and leave running.
 
@@ -21,15 +21,15 @@ Agent Foundry takes one GitHub issue to one reviewed pull request. AI agents ask
 
 ## What it does, and what it doesn't
 
-**The problem.** AI coding agents are fast, but it is easy to lose track of what was actually agreed, what was built, who checked it and who said it could ship. Agent Foundry puts the agents inside a fixed process. Every decision that matters is a recorded, verifiable human action.
+**The problem.** AI coding agents are fast, but it is easy to lose track of what was actually agreed, what was built, who checked it and who said it could ship. Agent Orchestrator puts the agents inside a fixed process. Every decision that matters is a recorded, verifiable human action.
 
 **What v1.0.0 does:**
 
 - **Plans.** A read-only Claude Code planner reads a GitHub issue and the repository. It asks clarifying questions ("Grill Me") and writes a versioned **Software Implementation Plan (SIP)** with a SHA-256 fingerprint.
 - **Verifies approval.** The owner approves that exact SIP with a one-line GitHub comment. A separate `foundry-signer` account captures and signs it. The runtime checks the signature, the comment and the SIP's bytes again before anything is built.
-- **Implements in a sandbox.** Claude Code implements the SIP as a separate Unix user, with file tools only, no Git and no token. Your configured checks then run as another user. Foundry validates the result and pushes one branch, and opens **one draft pull request**.
-- **Reviews independently.** Foundry reads the real CI results for the exact commit. Then it runs an **Oracle**: a separate, read-only Claude Code session as its own user, with no credentials, which reviews the change against the SIP. On REJECT, Foundry repairs the PR up to three times and reviews it again.
-- **Hands off to you.** On an Oracle ACCEPT, you post an exact ACCEPT comment and Foundry records it. Then you merge in GitHub.
+- **Implements in a sandbox.** Claude Code implements the SIP as a separate Unix user, with file tools only, no Git and no token. Your configured checks then run as another user. The Orchestrator validates the result and pushes one branch, and opens **one draft pull request**.
+- **Reviews independently.** The Orchestrator reads the real CI results for the exact commit. Then it runs an **Oracle**: a separate, read-only Claude Code session as its own user, with no credentials, which reviews the change against the SIP. On REJECT, the Orchestrator repairs the PR up to three times and reviews it again.
+- **Hands off to you.** On an Oracle ACCEPT, you post an exact ACCEPT comment and the Orchestrator records it. Then you merge in GitHub.
 - **Survives interruptions.** Every step is journaled in SQLite. After a crash you run the same command again, and nothing external (branch, PR, comment) is duplicated.
 
 **What it deliberately does not do:**
@@ -43,16 +43,16 @@ Agent Foundry takes one GitHub issue to one reviewed pull request. AI agents ask
 
 ### Roles
 
-| Role                     | Who or what                                                                                    | Responsible for                                                                                                                        | Cannot                                                                        |
-| ------------------------ | ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| **Owner**                | You: the repository owner and host administrator, the only approver                            | Requirements and answers; approving the exact SIP; capturing the approval; final acceptance; the merge; all credentials and host setup | Be replaced by an agent: approval and acceptance are your own GitHub comments |
-| **Operator and runtime** | An unprivileged Unix user running the Foundry CLI, acting on GitHub through a **machine user** | Running each step; keeping the journal (SQLite); collecting and checking evidence; opening the plan and implementation PRs             | Sign approvals, merge to the base branch, or read the signer's secrets        |
-| **Planner**              | Claude Code as the operator, read-only tools                                                   | Clarifying requirements ("Grill Me") and writing the SIP                                                                               | Approve its own plan, or change files                                         |
-| **Trusted signer**       | The `foundry-signer` system user, run only by the owner through `sudo`                         | Capturing the owner's APPROVE comment and signing it into a local evidence store                                                       | Write to repositories; be run or read by the operator                         |
-| **Implementer**          | Claude Code as `foundry-agent`, in a root-owned systemd sandbox                                | Writing the code and tests for the approved SIP                                                                                        | See any token, Git, the journal or the signer                                 |
-| **Checks**               | Your build and test commands, run as `foundry-check`                                           | Validating each implementation before it is pushed                                                                                     | Change the implementer's workspace or see its login                           |
-| **Oracle**               | Claude Code as `foundry-oracle`, read-only, in its own sandbox                                 | Reviewing the exact commit against the SIP, the CI evidence and the repository's rules                                                 | Edit anything, see any token, or turn its verdict into merge permission       |
-| **CI**                   | The repository's GitHub Actions workflows                                                      | Building and testing the exact pull-request head; Foundry reads the results itself                                                     | Be faked by the agents: workflows must be read-only, and Foundry audits them  |
+| Role                     | Who or what                                                                                         | Responsible for                                                                                                                        | Cannot                                                                                |
+| ------------------------ | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| **Owner**                | You: the repository owner and host administrator, the only approver                                 | Requirements and answers; approving the exact SIP; capturing the approval; final acceptance; the merge; all credentials and host setup | Be replaced by an agent: approval and acceptance are your own GitHub comments         |
+| **Operator and runtime** | An unprivileged Unix user running the Orchestrator CLI, acting on GitHub through a **machine user** | Running each step; keeping the journal (SQLite); collecting and checking evidence; opening the plan and implementation PRs             | Sign approvals, merge to the base branch, or read the signer's secrets                |
+| **Planner**              | Claude Code as the operator, read-only tools                                                        | Clarifying requirements ("Grill Me") and writing the SIP                                                                               | Approve its own plan, or change files                                                 |
+| **Trusted signer**       | The `foundry-signer` system user, run only by the owner through `sudo`                              | Capturing the owner's APPROVE comment and signing it into a local evidence store                                                       | Write to repositories; be run or read by the operator                                 |
+| **Implementer**          | Claude Code as `foundry-agent`, in a root-owned systemd sandbox                                     | Writing the code and tests for the approved SIP                                                                                        | See any token, Git, the journal or the signer                                         |
+| **Checks**               | Your build and test commands, run as `foundry-check`                                                | Validating each implementation before it is pushed                                                                                     | Change the implementer's workspace or see its login                                   |
+| **Oracle**               | Claude Code as `foundry-oracle`, read-only, in its own sandbox                                      | Reviewing the exact commit against the SIP, the CI evidence and the repository's rules                                                 | Edit anything, see any token, or turn its verdict into merge permission               |
+| **CI**                   | The repository's GitHub Actions workflows                                                           | Building and testing the exact pull-request head; the Orchestrator reads the results itself                                            | Be faked by the agents: workflows must be read-only, and the Orchestrator audits them |
 
 ### The workflow
 
@@ -128,6 +128,8 @@ Setup is a documented manual procedure: there is no installer. [Onboarding, Part
 6. **Owner:** log in the implementer and the Oracle, and create the Oracle user ([Oracle operations](docs/ORACLE-OPERATIONS.md)).
 7. **Operator:** start a fresh login session so the new group membership applies.
 
+The host side keeps the project's earlier short name, `foundry`: the `foundry-agent`, `foundry-check`, `foundry-oracle` and `foundry-signer` users, `/etc/foundry`, `foundry.config.json`, `ops/foundry-sandbox` and the `foundry/<run-id>` branches. Those names are part of the runtime and are unchanged.
+
 ## Adding a repository
 
 Each repository is added with [Onboarding, Part B](docs/ONBOARDING.md#part-b-add-a-repository). Nothing about one repository's setup grants anything on another. You need:
@@ -135,7 +137,7 @@ Each repository is added with [Onboarding, Part B](docs/ONBOARDING.md#part-b-add
 - **GitHub access:** the machine user as a collaborator with **Write**.
 - **Branch protection:** the `protect-main` ruleset on the default branch, so that only the owner can update or merge it.
 - **Actions:** workflow permissions set to **read-only**.
-- **CI workflow:** required workflows, committed by the owner, that run on GitHub-hosted runners on every `pull_request` and pass Foundry's workflow audit: read-only `permissions:`, no secret other than `GITHUB_TOKEN`, one plain job per required check ([the rules](docs/ONBOARDING.md)).
+- **CI workflow:** required workflows, committed by the owner, that run on GitHub-hosted runners on every `pull_request` and pass the Orchestrator's workflow audit: read-only `permissions:`, no secret other than `GITHUB_TOKEN`, one plain job per required check ([the rules](docs/ONBOARDING.md)).
 - **Approval scope:** the repository added to the signer's configuration and to both read-only tokens.
 - **Build and test commands:** the checks the sandbox runs after each implementation, in a root-owned file `/etc/foundry/checks/OWNER__REPO.json`.
 - **Repository instructions (optional but recommended):** an `AGENTS.md` (or `CLAUDE.md`) in the target repository. The planner and the Oracle read it as the repository's rules, and the implementer may not change it.
@@ -183,8 +185,8 @@ The complete list is in the [operator guide](docs/OPERATOR-GUIDE.md#known-limits
 You can build and test the code, and see a simulated run, with Node.js 24, npm and Git alone:
 
 ```bash
-git clone <this repository's URL> agent-foundry
-cd agent-foundry
+git clone https://github.com/chrissysemens/AgentOrchestrator.git
+cd AgentOrchestrator
 npm ci
 npm run verify
 npm run cli -- demo
@@ -214,7 +216,7 @@ Start with the [operator guide](docs/OPERATOR-GUIDE.md). The [docs index](docs/R
 | [Implementation operations](docs/IMPLEMENTATION-OPERATIONS.md) | install the sandbox and run `implement`                                  |
 | [Oracle operations](docs/ORACLE-OPERATIONS.md)                 | install the Oracle and run `review` and `accept`                         |
 | [Oracle protocol](docs/ORACLE-PROTOCOL.md)                     | see the rules every Oracle review follows                                |
-| [AGENTS.md](AGENTS.md)                                         | contribute to Agent Foundry itself                                       |
+| [AGENTS.md](AGENTS.md)                                         | contribute to Agent Orchestrator itself                                  |
 
 ## Maintenance and license
 

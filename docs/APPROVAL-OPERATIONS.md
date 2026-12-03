@@ -4,9 +4,9 @@ This runbook sets up SIP approval evidence on a single supervised host. The appr
 
 1. A human posts an approval comment.
 2. A separate **signer** identity captures it and signs an attestation.
-3. The Foundry **runtime** independently re-fetches the evidence and checks it before anything reaches `APPROVED`.
+3. The Orchestrator **runtime** independently re-fetches the evidence and checks it before anything reaches `APPROVED`.
 
-> **Pilot-grade.** The local create-once store is a supervised-MVP compromise. It is not production-grade tamper-resistant storage: root and admins can delete or replace records. It does stop an agent forging approvals, because an agent can neither sign nor write the store, and every record is signature-verified and checked against live GitHub evidence. Production use would need, in addition, an external store that enforces write-once, no deletion and a retention period independently of this host; Foundry does not provide one.
+> **Pilot-grade.** The local create-once store is a supervised-MVP compromise. It is not production-grade tamper-resistant storage: root and admins can delete or replace records. It does stop an agent forging approvals, because an agent can neither sign nor write the store, and every record is signature-verified and checked against live GitHub evidence. Production use would need, in addition, an external store that enforces write-once, no deletion and a retention period independently of this host; the Orchestrator does not provide one.
 
 ## Identities
 
@@ -17,7 +17,7 @@ This runbook sets up SIP approval evidence on a single supervised host. The appr
 | Agent subprocesses (the planner, later the implementer) | Nothing: they get a scrubbed environment with no token                                                                     | See either token, the key or the store                                    |
 | The owner (the only allowed approver, with sudo)        | Their GitHub account; the admin password                                                                                   | Share a credential that can comment as them with any agent or the runtime |
 
-**The signer must never run code the agent can modify.** It runs a root-owned copy of Agent Foundry at a reviewed commit, with a root-owned Node.js. It never runs the runtime user's checkout or Node. It runs `src/signer-cli.ts` with plain Node.js type stripping, **never through `tsx`**: tsx keeps a compiled-code cache in the shared temporary directory (`/tmp/tsx-<uid>`), which another local user could create in advance and fill with code that would then run as the signer. The signer's modules use only Node built-ins (a test enforces this), so it needs no `node_modules` at all.
+**The signer must never run code the agent can modify.** It runs a root-owned copy of Agent Orchestrator at a reviewed commit, with a root-owned Node.js. It never runs the runtime user's checkout or Node. It runs `src/signer-cli.ts` with plain Node.js type stripping, **never through `tsx`**: tsx keeps a compiled-code cache in the shared temporary directory (`/tmp/tsx-<uid>`), which another local user could create in advance and fill with code that would then run as the signer. The signer's modules use only Node built-ins (a test enforces this), so it needs no `node_modules` at all.
 
 ## The actual isolation boundary
 
@@ -38,7 +38,7 @@ So the operator user cannot produce a validly signed attestation for an approval
 
 - It can read the runtime token. That token is read-only (Issues and Contents) on the target repositories, so the exposure is limited to reading them.
 - It owns the runtime's code, config and SQLite state. It could patch its checkout or write `SIP_APPROVED` into the state database directly. A runtime `APPROVED` state is therefore **not** proof of approval against the operator user. It is a check on honest operation, not a security boundary.
-- The "agents hold nothing" guarantee covers agent **subprocesses** started by Foundry (scrubbed environment, file tools confined to the checkout). It does not cover the operator's own shell.
+- The "agents hold nothing" guarantee covers agent **subprocesses** started by the Orchestrator (scrubbed environment, file tools confined to the checkout). It does not cover the operator's own shell.
 
 **Comment-forgery rule.** The signer trusts any unedited comment whose author ID is on the allow-list. A token that can comment as the owner can therefore forge an approval, and the API cannot tell a token-posted comment from a hand-typed one. This is why the operator acts on GitHub through a separate **machine user**, which is never in `allowed_human_ids`, and why no owner token is kept on the host. **Never add a repository to the signer's `repositories` while any agent holds an owner token with Issues or Pull requests write access to it.** The same applies to any GitHub App or OAuth app (for example Copilot or Claude integrations) that can post comments that show as the owner's.
 
@@ -85,7 +85,7 @@ sudo tar --no-same-owner -xJf node-v24.22.3-linux-x64.tar.xz -C /opt
 sudo chown -R root:root /opt/node-v24.22.3-linux-x64
 cd / && rm -rf "$d"
 
-sudo git clone https://github.com/OWNER/AGENT-FOUNDRY-REPO.git /opt/agentfoundry-signer   # this repository
+sudo git clone https://github.com/OWNER/AGENT-ORCHESTRATOR-REPO.git /opt/agentfoundry-signer   # this repository
 cd /opt/agentfoundry-signer
 sudo git checkout REVIEWED_COMMIT
 sudo chown -R root:root /opt/agentfoundry-signer
@@ -150,7 +150,7 @@ EOF
 
 ### 6. Runtime configuration
 
-Add this block to the runtime's Foundry config:
+Add this block to the runtime's Orchestrator config:
 
 ```json
 "approval": {
