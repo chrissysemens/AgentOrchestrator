@@ -1,0 +1,31 @@
+{
+  "repository": "OWNER/REPO",
+  "checkout": "/home/OPERATOR/repos/REPO",
+  "base_branch": "main",
+  "state_dir": "/home/OPERATOR/foundry-state/REPO",
+  "planner": {
+    "provider": "claude-code",
+    "executable": "claude",
+    "auth_method": "claude.ai",
+    "timeout_ms": 300000
+  },
+  "approval": {
+    "allowed_human_ids": [0],
+    "attestation_dir": "/var/lib/foundry-approvals",
+    "trusted_keys_file": "/etc/foundry/trusted-keys.json",
+    "signer_dir": "/var/lib/foundry-signer/signer"
+  },
+  "implementation": {
+    "write_token_file": "/home/OPERATOR/.config/foundry/machine-user-token",
+    "machine_user_id": 0,
+    "machine_user_login": "MACHINE-USER",
+    "max_budget_usd": 5,
+    "forbidden_paths": [],
+    "required_checks": [
+      { "name": "test", "workflow": ".github/workflows/ci.yml" }
+    ],
+    "ci_wait_ms": 900000,
+    "pause_on_ci_failure": false,
+    "oracle": { "enabled": true }
+  }
+}

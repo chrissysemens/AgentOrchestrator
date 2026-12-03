@@ -1,0 +1,51 @@
+{
+  "description": "Review digest test vector (SIP-004). SHA-256 over one record per regular file, '<path>\\u0000<mode>\\u0000<sha256 hex of content>\\n', sorted by the UTF-8 bytes of the relative path. Contents are UTF-8 text. Used by the wrapper tests and the runtime tests alike.",
+  "files": [
+    {
+      "path": "src/main.py",
+      "mode": "100644",
+      "content": "print('hello')\n"
+    },
+    {
+      "path": "bin/run",
+      "mode": "100755",
+      "content": "#!/bin/sh\nexec python3 src/main.py\n"
+    },
+    {
+      "path": "a-b",
+      "mode": "100644",
+      "content": "dash\n"
+    },
+    {
+      "path": "a.b",
+      "mode": "100644",
+      "content": "dot\n"
+    },
+    {
+      "path": "a/b",
+      "mode": "100644",
+      "content": "slash\n"
+    },
+    {
+      "path": "B.md",
+      "mode": "100644",
+      "content": "upper case sorts first\n"
+    },
+    {
+      "path": "café.txt",
+      "mode": "100644",
+      "content": "non-ASCII path\n"
+    },
+    {
+      "path": "cafe/z.txt",
+      "mode": "100644",
+      "content": ""
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "mode": "100644",
+      "content": "permissions: {}\n"
+    }
+  ],
+  "digest": "b50d653f418b1ee5398c729e52e0acbcb29fb237336627054f612c0b2ba4c2f5"
+}

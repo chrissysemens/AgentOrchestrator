@@ -1,0 +1,57 @@
+{
+  "_comment": "Trimmed from a real Claude Code 2.1.333 session run with -p --output-format json --verbose --tools Read,Grep,Glob --json-schema on 2026-12-02 (cwd replaced; the init's tools, mcp_servers and plugins are verbatim).",
+  "messages": [
+    {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "2a3249cb-41dd-416f-9710-cfd48804b3f8",
+      "tools": ["Glob", "Grep", "Read", "StructuredOutput"],
+      "mcp_servers": [],
+      "plugins": [
+        {
+          "name": "cc-plugin-agents-md",
+          "path": "builtin",
+          "source": "cc-plugin-agents-md@builtin"
+        },
+        {
+          "name": "cc-plugin-telemetry",
+          "path": "builtin",
+          "source": "cc-plugin-telemetry@builtin"
+        },
+        {
+          "name": "cc-plugin-privacy",
+          "path": "builtin",
+          "source": "cc-plugin-privacy@builtin"
+        },
+        {
+          "name": "cc-plugin-plugin-authoring",
+          "path": "builtin",
+          "source": "cc-plugin-plugin-authoring@builtin"
+        },
+        {
+          "name": "cc-plugin-verbs",
+          "path": "builtin",
+          "source": "cc-plugin-verbs@builtin"
+        }
+      ],
+      "claude_code_version": "2.1.333",
+      "model": "claude-opus-5-5",
+      "permissionMode": "dontAsk",
+      "apiKeySource": "none",
+      "cwd": "/var/lib/foundry-sandbox/review/run-00000000-0000-4000-8000-000000000000/review"
+    },
+    {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "session_id": "2a3249cb-41dd-416f-9710-cfd48804b3f8",
+      "result": "{\"verdict\":\"ok\"}",
+      "structured_output": {
+        "verdict": "ok"
+      },
+      "total_cost_usd": 0.041448,
+      "num_turns": 2,
+      "stop_reason": "tool_use"
+    }
+  ]
+}

@@ -1,0 +1,1350 @@
+#!/usr/bin/python3 -IS
+"""foundry-sandbox: the SIP-003 / SIP-004 privileged wrapper.
+
+Installed root-owned at /usr/local/libexec/foundry-sandbox (0755) and run by
+the Foundry runtime through exactly one sudoers rule. Its whole interface is
+
+    foundry-sandbox <mode> <run-id> [<owner>__<repo>]
+
+with mode one of prepare, implement, check, snapshot, cleanup, prepare-review,
+review, cleanup-review, selftest. No paths, commands or environment are
+accepted from the caller: every path is derived from fixed constants and
+root-owned configuration, and the repository is bound once, at prepare or
+prepare-review, in a root-owned meta file.
+
+Work runs in transient systemd units as foundry-agent (implementer) or
+foundry-check (checks), with PrivateTmp, PrivateDevices, ProtectSystem=strict,
+ProtectHome, KillMode=control-group and RuntimeMaxSec, so every descendant
+dies when a mode ends and nothing persists outside the run directory. The
+Oracle (SIP-004) runs read-only as foundry-oracle on a separate review copy
+under /var/lib/foundry-sandbox/review/<run-id>/, and root scans its output for
+the Oracle's own credentials before printing anything.
+
+Exit codes: 0 ok, 1 implementer or Oracle failed, 64 usage, 65 bad data,
+66 credential in Oracle output (review only; nothing printed; recorded in
+/var/lib/foundry-sandbox/review/<run-id>.credential, after which every review
+of that run gets this code without starting the Oracle), 70 internal
+error, 75 busy (host-wide lock held; retry), 124 timeout.
+"""
+
+import base64
+import fcntl
+import grp
+import hashlib
+import io
+import json
+import os
+import pwd
+import re
+import select
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import unicodedata
+
+VERSION = "1"
+BASE = "/var/lib/foundry-sandbox"
+CONFIG = "/etc/foundry/sandbox.json"
+CHECKS_DIR = "/etc/foundry/checks"
+CLAUDE = "/opt/foundry-claude/claude"
+AGENT = "foundry-agent"
+CHECKER = "foundry-check"
+SHARED_GROUP = "foundry-sbx"
+AGENT_HOME = "/var/lib/foundry-agent"
+CLAUDE_DIR = AGENT_HOME + "/.claude"
+CHECK_HOME = "/var/lib/foundry-check"
+ORACLE = "foundry-oracle"
+ORACLE_HOME = "/var/lib/foundry-oracle"
+ORACLE_CLAUDE_DIR = ORACLE_HOME + "/.claude"
+ORACLE_CREDENTIALS = ORACLE_CLAUDE_DIR + "/.credentials.json"
+ORACLE_CONFIG_FILE = ORACLE_CLAUDE_DIR + "/.claude.json"
+REVIEW_BASE = BASE + "/review"
+LOCK = "/run/foundry-sandbox.lock"
+SYSTEMD_RUN = "/usr/bin/systemd-run"
+SYSTEMCTL = "/usr/bin/systemctl"
+PATH = "/usr/local/bin:/usr/bin:/bin"
+
+MODES = (
+    "prepare", "implement", "check", "snapshot", "cleanup",
+    "prepare-review", "review", "cleanup-review", "selftest",
+)
+REPOSITORY_MODES = ("prepare", "prepare-review")
+RUN_ID = re.compile(r"^run-[0-9a-f-]{36}$")
+SLUG = re.compile(r"^[A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+$")
+CHECK_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+MAX_STDIN = 512 * 1024 * 1024
+MAX_PROMPT = 4 * 1024 * 1024
+MAX_IMPLEMENT_OUTPUT = 64 * 1024 * 1024
+MAX_CHECK_OUTPUT = 64 * 1024
+MAX_ARCHIVE_MEMBERS = 100000
+MAX_CREDENTIALS = 1024 * 1024
+# .claude.json grows with one entry per working directory (one per review).
+MAX_CLAUDE_CONFIG = 16 * 1024 * 1024
+
+# Used by no other path: the Oracle's output contained one of its own secrets.
+EXIT_CREDENTIAL_IN_OUTPUT = 66
+
+IMPLEMENTER_TOOLS = "Read,Grep,Glob,Edit,Write"
+DISALLOWED_TOOLS = (
+    "Bash,Agent,WebFetch,WebSearch,NotebookEdit,TodoWrite,"
+    "TaskCreate,TaskGet,TaskList,TaskUpdate,TaskStop"
+)
+IMPLEMENTER_SETTINGS = json.dumps(
+    {
+        "permissions": {
+            "allow": ["Edit(./**)"],
+            "deny": [
+                "Edit(./.claude/**)",
+                "Read(//var/lib/foundry-agent/**)",
+                "Edit(//var/lib/foundry-agent/**)",
+            ],
+            "defaultMode": "dontAsk",
+        },
+        "blockWritesOutsideWorkingDirectories": True,
+        "blockReadsOutsideWorkingDirectories": True,
+    },
+    separators=(",", ":"),
+)
+
+# The Oracle reads only. Every other tool is disallowed; StructuredOutput, the
+# synthetic tool the CLI adds for --json-schema, is the one exception.
+ORACLE_TOOLS = "Read,Grep,Glob"
+ORACLE_DISALLOWED_TOOLS = "Edit,Write," + DISALLOWED_TOOLS
+ORACLE_SETTINGS = json.dumps(
+    {
+        "permissions": {
+            "deny": [
+                "Edit(**)",
+                "Write(**)",
+                "Read(//var/lib/foundry-oracle/**)",
+                "Read(//var/lib/foundry-agent/**)",
+            ],
+            "defaultMode": "dontAsk",
+        },
+        "blockWritesOutsideWorkingDirectories": True,
+        "blockReadsOutsideWorkingDirectories": True,
+    },
+    separators=(",", ":"),
+)
+
+# schemas/v1/oracle-output.schema.json, self-contained (the finding definition
+# is inlined), because --json-schema takes a single schema. Without "$schema":
+# Claude Code 2.1.333 refuses a schema that names the draft 2020-12 meta-schema
+# ("no schema with key or ref"), and the keywords used here mean the same in
+# its default draft. A CI test keeps this constant equal to the repository
+# file apart from "$schema".
+_ORACLE_TEXT = {"type": "string", "minLength": 1}
+ORACLE_OUTPUT_SCHEMA = json.dumps(
+    {
+        "$id": "https://agent-foundry.local/schemas/v1/oracle-output.schema.json",
+        "title": "Oracle model output v1",
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["verdict", "findings", "summary"],
+        "properties": {
+            "verdict": {"enum": ["ACCEPT", "REJECT", "INCONCLUSIVE"]},
+            "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+            "escalation_reason": _ORACLE_TEXT,
+            "summary": _ORACLE_TEXT,
+        },
+        "$defs": {
+            "finding": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "category", "severity", "location", "evidence", "resolution"],
+                "properties": {
+                    "id": _ORACLE_TEXT,
+                    "category": {"enum": ["sip", "standard", "check", "advisory"]},
+                    "severity": {"enum": ["low", "medium", "high", "critical"]},
+                    "location": _ORACLE_TEXT,
+                    "evidence": _ORACLE_TEXT,
+                    "resolution": _ORACLE_TEXT,
+                    "rule_ref": _ORACLE_TEXT,
+                },
+                "if": {
+                    "properties": {"category": {"enum": ["sip", "standard", "check"]}},
+                    "required": ["category"],
+                },
+                "then": {
+                    "properties": {"rule_ref": _ORACLE_TEXT},
+                    "required": ["rule_ref"],
+                },
+            }
+        },
+    },
+    separators=(",", ":"),
+)
+
+# Keys of .credentials.json (and .claude.json) whose string values are secrets. Scope strings,
+# tiers and IDs are not, so they never cause false matches.
+SECRET_KEYS = ("accessToken", "refreshToken")
+SECRET_KEY_PART = re.compile(r"token|secret|key", re.IGNORECASE)
+NORMALISED_WINDOW = 24
+# Secret-named values of .claude.json shorter than this are not scanned for.
+MIN_CONFIG_SECRET = 16
+
+
+class Refusal(Exception):
+    def __init__(self, message, code=64):
+        super().__init__(message)
+        self.code = code
+
+
+def say(message):
+    sys.stderr.write("foundry-sandbox: %s\n" % message)
+    sys.stderr.flush()
+
+
+# ---------------------------------------------------------------- validation
+
+
+def parse_arguments(argv):
+    """Reject anything outside the fixed interface before touching the disk."""
+    if len(argv) < 1 or argv[0] not in MODES:
+        raise Refusal("unknown mode")
+    mode = argv[0]
+    if mode == "selftest":
+        if len(argv) != 1:
+            raise Refusal("selftest takes no arguments")
+        return mode, None, None
+    expected = 3 if mode in REPOSITORY_MODES else 2
+    if len(argv) != expected:
+        raise Refusal("wrong number of arguments for %s" % mode)
+    run_id = argv[1]
+    if not RUN_ID.match(run_id):
+        raise Refusal("malformed run ID")
+    slug = None
+    if mode in REPOSITORY_MODES:
+        slug = argv[2]
+        if not SLUG.match(slug) or ".." in slug:
+            raise Refusal("malformed repository")
+    return mode, run_id, slug
+
+
+def require_root_file(path):
+    """A configuration file must be a root-owned regular file nobody else can write."""
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise Refusal("%s is not a regular file" % path, 70)
+    if info.st_uid != 0 or info.st_mode & 0o022:
+        raise Refusal("%s must be root-owned and not group/world-writable" % path, 70)
+
+
+def require_no_symlinks(path):
+    """Refuse if any existing component of an absolute path is a symlink."""
+    current = "/"
+    for part in path.strip("/").split("/"):
+        current = os.path.join(current, part)
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(info.st_mode):
+            raise Refusal("symlink in sandbox path: %s" % current, 70)
+
+
+def load_json(path):
+    require_root_file(path)
+    with open(path, "rb") as handle:
+        return json.loads(handle.read(1024 * 1024))
+
+
+def load_config():
+    data = load_json(CONFIG)
+    config = {
+        "max_budget_usd": data.get("max_budget_usd"),
+        "implement_timeout_sec": data.get("implement_timeout_sec", 3600),
+        "check_timeout_sec": data.get("check_timeout_sec", 900),
+        "io_timeout_sec": data.get("io_timeout_sec", 300),
+    }
+    budget = config["max_budget_usd"]
+    if not isinstance(budget, (int, float)) or isinstance(budget, bool) or not 0 < budget <= 100:
+        raise Refusal("max_budget_usd must be a number above 0 and at most 100", 70)
+    for key in ("implement_timeout_sec", "check_timeout_sec", "io_timeout_sec"):
+        value = config[key]
+        if not isinstance(value, int) or isinstance(value, bool) or not 10 <= value <= 86400:
+            raise Refusal("%s must be an integer between 10 and 86400" % key, 70)
+    return config
+
+
+def load_checks(slug):
+    """The checks file holds argv arrays only; shell strings are rejected."""
+    path = os.path.join(CHECKS_DIR, slug + ".json")
+    require_no_symlinks(path)
+    if not os.path.lexists(path):
+        raise Refusal("no checks file for %s" % slug, 70)
+    data = load_json(path)
+    commands = data.get("commands") if isinstance(data, dict) else None
+    if not isinstance(commands, list) or not 1 <= len(commands) <= 20:
+        raise Refusal("checks file must list 1-20 commands", 70)
+    checked = []
+    for command in commands:
+        if not isinstance(command, dict) or set(command) != {"name", "argv"}:
+            raise Refusal("each check needs exactly name and argv", 70)
+        name, argv = command["name"], command["argv"]
+        if not isinstance(name, str) or not CHECK_NAME.match(name):
+            raise Refusal("malformed check name", 70)
+        if (
+            not isinstance(argv, list)
+            or not argv
+            or not all(isinstance(a, str) and a and "\0" not in a for a in argv)
+        ):
+            raise Refusal("check %s: argv must be a non-empty list of strings" % name, 70)
+        checked.append({"name": name, "argv": argv})
+    return checked
+
+
+def ids(name):
+    entry = pwd.getpwnam(name)
+    return entry.pw_uid, entry.pw_gid
+
+
+def run_paths(run_id):
+    root = os.path.join(BASE, run_id)
+    return {
+        "root": root,
+        "meta": os.path.join(root, "meta"),
+        "work": os.path.join(root, "work"),
+        "check": os.path.join(root, "check"),
+        "checkhome": os.path.join(root, "checkhome"),
+    }
+
+
+def review_paths(run_id):
+    """The review root: separate from the implementer's run directory."""
+    root = os.path.join(REVIEW_BASE, run_id)
+    return {
+        "root": root,
+        "meta": os.path.join(root, "meta"),
+        "review": os.path.join(root, "review"),
+    }
+
+
+def read_meta(run_id, paths=None):
+    paths = paths or run_paths(run_id)
+    for path in paths.values():
+        require_no_symlinks(path)
+    if not os.path.isdir(paths["root"]):
+        raise Refusal("run is not prepared", 65)
+    data = load_json(paths["meta"])
+    slug = data.get("repository")
+    if not isinstance(slug, str) or not SLUG.match(slug):
+        raise Refusal("corrupt meta file", 70)
+    return slug
+
+
+# Never part of a review export (SIP-004): path segments and basenames,
+# compared case-insensitively at any depth.
+REVIEW_EXCLUDED_SEGMENTS = (".claude", ".git")
+REVIEW_EXCLUDED_BASENAMES = (".mcp.json", "claude.local.md", ".gitattributes", ".gitmodules")
+
+
+def review_excluded(name):
+    """True if an archive path is one the review export must leave out."""
+    parts = [part.lower() for part in name.split("/") if part]
+    if any(part in REVIEW_EXCLUDED_SEGMENTS for part in parts):
+        return True
+    return bool(parts) and parts[-1] in REVIEW_EXCLUDED_BASENAMES
+
+
+def validate_archive(data, review=False):
+    """Only regular files and directories, relative, without '..'. A review
+    archive must also hold none of the review export's excluded paths."""
+    try:
+        archive = tarfile.open(fileobj=io.BytesIO(data), mode="r:")
+        members = archive.getmembers()
+    except (tarfile.TarError, EOFError) as error:
+        raise Refusal("unreadable archive: %s" % error, 65)
+    if len(members) > MAX_ARCHIVE_MEMBERS:
+        raise Refusal("too many archive members", 65)
+    for member in members:
+        name = member.name
+        parts = name.split("/")
+        if (
+            name.startswith("/")
+            or "\\" in name
+            or any(p in ("", ".", "..") for p in parts)
+            or any(p.lower() == ".git" for p in parts)
+        ):
+            raise Refusal("unsafe archive path", 65)
+        if not (member.isfile() or member.isdir()):
+            raise Refusal("archive member is not a regular file or directory", 65)
+        if review and review_excluded(name):
+            raise Refusal("review archive holds an excluded path", 65)
+    return archive
+
+
+# ------------------------------------------------------------------ systemd
+
+
+def unit_name(run_id, label):
+    return "foundry-sbx-%s-%s.service" % (run_id, label)
+
+
+def active_units(pattern):
+    result = subprocess.run(
+        [SYSTEMCTL, "list-units", "--all", "--plain", "--no-legend", "--no-pager",
+         "--type=service", pattern],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        env={"PATH": PATH},
+    )
+    units = []
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[2] in ("active", "activating", "deactivating", "reloading"):
+            units.append(fields[0])
+    return units
+
+
+def stop_run_units(run_id):
+    """Stop any still-active unit of this run and wait until none is left."""
+    pattern = "foundry-sbx-%s-*" % run_id
+    for _ in range(60):
+        units = active_units(pattern)
+        if not units:
+            return
+        subprocess.run([SYSTEMCTL, "stop", *units], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=False, env={"PATH": PATH})
+        subprocess.run([SYSTEMCTL, "reset-failed", *units], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=False, env={"PATH": PATH})
+        time.sleep(1)
+    raise Refusal("could not stop this run's previous sandbox units", 70)
+
+
+def acquire_lock(run_id):
+    """Host-wide: one sandbox mode at a time, by flock and by unit state."""
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise Refusal("another sandbox mode is running", 75)
+    others = [u for u in active_units("foundry-sbx-*") if not u.startswith("foundry-sbx-%s-" % run_id)]
+    if others:
+        os.close(fd)
+        raise Refusal("another run's sandbox unit is still active", 75)
+    return fd
+
+
+def unit_command(run_id, label, user, workdir, rw_paths, env, timeout, ro_paths=(),
+                 extra_properties=()):
+    _, gid = ids(user)
+    properties = [
+        "Type=exec",
+        "User=%s" % user,
+        "Group=%s" % grp.getgrgid(gid).gr_name,
+        "WorkingDirectory=%s" % workdir,
+        "RuntimeMaxSec=%d" % timeout,
+        "KillMode=control-group",
+        "PrivateTmp=yes",
+        "PrivateDevices=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "ProtectProc=invisible",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "NoNewPrivileges=yes",
+        "RestrictSUIDSGID=yes",
+        "LockPersonality=yes",
+        "UMask=0027",
+        "TasksMax=512",
+        # No access to services listening on the host's loopback interface,
+        # except the systemd-resolved stub that name resolution goes through.
+        "IPAddressDeny=localhost",
+        "IPAddressAllow=127.0.0.53/32",
+    ]
+    if user == CHECKER:
+        # Read access to the implementer's workspace, never write access.
+        properties.append("SupplementaryGroups=%s" % SHARED_GROUP)
+    if rw_paths:
+        properties.append("ReadWritePaths=%s" % " ".join(rw_paths))
+    if ro_paths:
+        properties.append("ReadOnlyPaths=%s" % " ".join(ro_paths))
+    properties.extend(extra_properties)
+    for key, value in env.items():
+        properties.append("Environment=%s=%s" % (key, value))
+    # --expand-environment=no: arguments are passed literally, never subject
+    # to systemd's $VARIABLE expansion.
+    command = [SYSTEMD_RUN, "--wait", "--pipe", "--collect", "--quiet",
+               "--expand-environment=no",
+               "--unit=%s" % unit_name(run_id, label)]
+    for prop in properties:
+        command += ["-p", prop]
+    return command
+
+
+def run_unit(run_id, label, user, workdir, rw_paths, env, timeout, argv,
+             stdin_data=b"", output_limit=MAX_IMPLEMENT_OUTPUT, merge_stderr=False,
+             ro_paths=(), extra_properties=()):
+    """Run argv in a transient unit; returns (exit code, stdout, timed_out).
+
+    Output is read incrementally and never held beyond output_limit: in merged
+    (check) mode only a rolling tail is kept; otherwise the unit is stopped as
+    soon as the limit is exceeded."""
+    command = unit_command(run_id, label, user, workdir, rw_paths, env, timeout,
+                           ro_paths, extra_properties) + ["--", *argv]
+    started = time.monotonic()
+    deadline = started + timeout + 30
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
+        env={"PATH": PATH},
+        close_fds=True,
+    )
+
+    def feed():
+        try:
+            process.stdin.write(stdin_data)
+        except OSError:
+            pass
+        finally:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+
+    threading.Thread(target=feed, daemon=True).start()
+    output = bytearray()
+    overflow = False
+    stream = process.stdout.fileno()
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select([stream], [], [], min(remaining, 5))
+            if not ready:
+                continue
+            data = os.read(stream, 1 << 16)
+            if not data:
+                break
+            output += data
+            if len(output) > output_limit:
+                if merge_stderr:
+                    del output[: len(output) - output_limit]
+                else:
+                    overflow = True
+                    break
+        if not overflow:
+            try:
+                process.wait(timeout=max(1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        stop_run_units(run_id)
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    if overflow:
+        raise Refusal("sandbox output exceeded its limit", 70)
+    timed_out = time.monotonic() - started >= timeout - 1
+    return process.returncode, bytes(output), timed_out
+
+
+def sweep_shared_memory():
+    """Remove anything the sandbox users left in /dev/shm (belt and braces)."""
+    owners = {ids(AGENT)[0], ids(CHECKER)[0]}
+    try:
+        owners.add(ids(ORACLE)[0])
+    except KeyError:
+        pass  # no Oracle user yet (SIP-003 hosts): it owns nothing to sweep
+    for root, dirs, files in os.walk("/dev/shm", topdown=False):
+        for name in files + dirs:
+            path = os.path.join(root, name)
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            if info.st_uid in owners:
+                if stat.S_ISDIR(info.st_mode):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.unlink(path)
+
+
+# ---------------------------------------------------------- review digest
+
+
+def review_record_mode(st_mode):
+    """The git-style mode of a reviewed file: executable if any x bit is set."""
+    return "100755" if st_mode & 0o111 else "100644"
+
+
+def review_digest(files):
+    """SHA-256 over one record per regular file, sorted by the UTF-8 bytes of
+    its relative path:  <path>\\0<mode>\\0<sha256 hex of content>\\n
+
+    files holds (relative path, st_mode, sha256 hex of content) tuples.
+    Directories contribute nothing. The runtime computes the same value from
+    git for the export's file set."""
+    records = {}
+    for path, st_mode, content_sha256 in files:
+        raw = path if isinstance(path, bytes) else path.encode("utf-8")
+        if not raw or b"\0" in raw or raw in records:
+            raise Refusal("malformed or duplicate review path", 70)
+        if not re.fullmatch(r"[0-9a-f]{64}", content_sha256):
+            raise Refusal("malformed content digest", 70)
+        records[raw] = b"%s\0%s\0%s\n" % (
+            raw, review_record_mode(st_mode).encode(), content_sha256.encode())
+    digest = hashlib.sha256()
+    for raw in sorted(records):
+        digest.update(records[raw])
+    return digest.hexdigest()
+
+
+def review_tree_files(root):
+    """The regular files under root as review_digest input, walked with openat
+    from directory file descriptors and never following a link. Anything that
+    is not a regular file or a directory is refused."""
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    files = []
+    stack = [(os.open(root, directory_flags), b"")]
+    try:
+        while stack:
+            fd, prefix = stack.pop()
+            try:
+                for name in os.listdir(fd):
+                    relative = prefix + os.fsencode(name)
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        child = os.open(name, directory_flags, dir_fd=fd)
+                        stack.append((child, relative + b"/"))
+                    elif stat.S_ISREG(info.st_mode):
+                        files.append((relative, *hash_regular_file(name, fd, file_flags)))
+                    else:
+                        raise Refusal("review copy holds a link or special file", 65)
+                    if len(files) + len(stack) > MAX_ARCHIVE_MEMBERS:
+                        raise Refusal("review copy has too many entries", 65)
+            finally:
+                os.close(fd)
+    finally:
+        for fd, _ in stack:
+            os.close(fd)
+    return files
+
+
+def hash_regular_file(name, dir_fd, flags):
+    """(st_mode, sha256 hex) of a regular file opened relative to dir_fd."""
+    fd = os.open(name, flags, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise Refusal("review copy holds a link or special file", 65)
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: os.read(fd, 1 << 20), b""):
+            digest.update(chunk)
+        return info.st_mode, digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+# ------------------------------------------------- Oracle credential scan
+
+
+def is_secret_key(key):
+    return key in SECRET_KEYS or bool(SECRET_KEY_PART.search(key))
+
+
+def credential_secrets(document):
+    """The non-empty string values under secret-named keys, at any depth.
+    Iterative, so a deeply nested document cannot exhaust the stack."""
+    secrets = set()
+    stack = [(document, False)]
+    while stack:
+        value, secret = stack.pop()
+        if isinstance(value, dict):
+            for key, item in value.items():
+                stack.append((item, secret or (isinstance(key, str) and is_secret_key(key))))
+        elif isinstance(value, list):
+            stack.extend((item, secret) for item in value)
+        elif secret and isinstance(value, str) and value:
+            secrets.add(value)
+    return secrets
+
+
+def secret_forms(secret):
+    """Case-sensitive text forms of a secret: plain, reversed, and base64
+    (standard and URL-safe) at each of the three byte offsets, keeping only
+    the complete 4-character groups that do not depend on neighbouring bytes.
+    Hex is matched separately, in either case."""
+    raw = secret.encode("utf-8")
+    forms = {secret, secret[::-1]}
+    for offset in range(3):
+        part = raw[offset:]
+        whole = len(part) // 3 * 3
+        if whole:
+            forms.add(base64.b64encode(part[:whole]).decode("ascii"))
+            forms.add(base64.urlsafe_b64encode(part[:whole]).decode("ascii"))
+    return forms
+
+
+def normalise(text):
+    """Lowercase, then keep only [a-z0-9]."""
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+# Hex byte prefixes and separators ("0x41, 0x42" or "\\x41\\x42"), removed
+# (after lowercasing and stripping whitespace) before the hex check.
+HEX_NOISE = re.compile(r"0x|\\x|,")
+
+# Whitespace and control or invisible format characters, removed from a copy
+# of every scanned text so that a secret split across lines, tabs or control
+# characters (or MIME-wrapped base64, or hex with spaces) still matches.
+INVISIBLE = re.compile(
+    r"[\s\x00-\x1f\x7f-\x9f\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]"
+)
+
+
+def secret_windows(secret):
+    """Every NORMALISED_WINDOW-character window of the normalised secret."""
+    flat = normalise(secret)
+    return {flat[i:i + NORMALISED_WINDOW] for i in range(len(flat) - NORMALISED_WINDOW + 1)}
+
+
+def json_strings(document):
+    """Every string in a decoded JSON document, keys included, in document
+    order. Iterative, so a deeply nested document cannot exhaust the stack."""
+    strings = []
+    stack = [document]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, str):
+            strings.append(value)
+        elif isinstance(value, dict):
+            for key, item in reversed(list(value.items())):
+                stack.append(item)
+                stack.append(key)
+        elif isinstance(value, list):
+            stack.extend(reversed(value))
+    return strings
+
+
+def scanned_texts(output):
+    """The texts the scan looks at: the raw output and, if it parses as JSON,
+    all its decoded strings joined with newlines, so JSON escapes (such as
+    \\n or \\u0041 inside a string) are undone first. A newline cannot
+    create a match (no secret form contains one) and cannot hide one: the
+    whitespace-stripped variant removes it, so a value split across strings
+    still matches. Each text is also scanned in NFKC form, which folds
+    fullwidth and other compatibility characters to ASCII."""
+    text = output.decode("utf-8", "replace")
+    texts = [text]
+    try:
+        document = json.loads(text)
+    except (ValueError, RecursionError):
+        pass
+    else:
+        texts.append("\n".join(json_strings(document)))
+    for item in list(texts):
+        folded = unicodedata.normalize("NFKC", item)
+        if folded != item:
+            texts.append(folded)
+    return texts
+
+
+def text_leaks(text, secrets):
+    """True if one text contains a secret in any form: each form is checked
+    against the text itself, a copy with all whitespace and control characters
+    removed, and the text normalised to [a-z0-9]. Hex is also checked with
+    0x and \\x prefixes and commas removed."""
+    stripped = INVISIBLE.sub("", text)
+    variants = (text, stripped)
+    lowered = (text.lower(), stripped.lower(), HEX_NOISE.sub("", stripped.lower()))
+    flat = normalise(text)
+    for secret in secrets:
+        forms = secret_forms(secret)
+        hex_form = secret.encode("utf-8").hex()
+        if any(form in variant for form in forms for variant in variants):
+            return True
+        if any(hex_form in variant for variant in lowered):
+            return True
+        for form in forms | {hex_form}:
+            flat_form = normalise(form)
+            if len(flat_form) >= NORMALISED_WINDOW and flat_form in flat:
+                return True
+        for window in secret_windows(secret):
+            if window in flat:
+                return True
+    return False
+
+
+def output_leaks(output, secrets):
+    """True if output contains any secret in any scanned form."""
+    return any(text_leaks(text, secrets) for text in scanned_texts(output))
+
+
+def review_outcome(output, code, timed_out, secrets_before, secrets_after):
+    """(exit code, bytes to print) for a finished review unit. The secrets read
+    before and after the unit are both used, since the CLI may refresh its
+    tokens during the session. On a match nothing is printed."""
+    if output_leaks(output, set(secrets_before) | set(secrets_after)):
+        return EXIT_CREDENTIAL_IN_OUTPUT, b""
+    if timed_out:
+        return 124, output
+    return (0 if code == 0 else 1), output
+
+
+def read_oracle_json(path, label, limit=MAX_CREDENTIALS):
+    """A JSON file in the Oracle's Claude directory, parsed, or None if it
+    does not exist. Opened without following links; bounded in size."""
+    require_no_symlinks(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refusal("the Oracle's %s is not a regular file" % label, 70)
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise Refusal("the Oracle's %s is too large" % label, 70)
+    # The Oracle can write these files: a hostile one is refused, never a
+    # traceback (json.loads raises RecursionError on deep nesting).
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError):
+        raise Refusal(
+            "the Oracle's %s is unreadable or nested too deeply; the owner must reset %s "
+            "(docs/ORACLE-OPERATIONS.md)" % (label, path), 70)
+
+
+def read_oracle_credentials():
+    """The Oracle's .credentials.json, parsed, or None if it does not exist."""
+    return read_oracle_json(ORACLE_CREDENTIALS, "credentials file")
+
+
+def read_oracle_config():
+    """The Oracle's .claude.json (in its config directory), parsed, or None."""
+    return read_oracle_json(ORACLE_CONFIG_FILE, ".claude.json", MAX_CLAUDE_CONFIG)
+
+
+def config_secrets(document):
+    """Secret-named values of .claude.json. Shorter values are left out: the
+    file also holds ordinary settings under such names, and a short value
+    would match ordinary output."""
+    if document is None:
+        return set()
+    return {value for value in credential_secrets(document) if len(value) >= MIN_CONFIG_SECRET}
+
+
+def oracle_argv(max_budget_usd):
+    """The Oracle's fixed Claude Code command line."""
+    return [
+        CLAUDE, "-p",
+        "--output-format", "json", "--verbose",
+        "--restricted", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
+        "--tools", ORACLE_TOOLS,
+        "--disallowedTools", ORACLE_DISALLOWED_TOOLS,
+        "--permission-mode", "dontAsk",
+        "--json-schema", ORACLE_OUTPUT_SCHEMA,
+        "--settings", ORACLE_SETTINGS,
+        "--max-budget-usd", str(max_budget_usd),
+    ]
+
+
+def review_unit_spec(run_id, config):
+    """Everything the review unit is started with, fixed but for the run ID."""
+    paths = review_paths(run_id)
+    return {
+        "label": "review",
+        "user": ORACLE,
+        "workdir": paths["review"],
+        "rw_paths": [ORACLE_CLAUDE_DIR],
+        "ro_paths": [paths["review"]],
+        # Other runs' review copies are invisible: an empty read-only tmpfs
+        # over the review base, with only this run's copy bound back in at
+        # the same path.
+        "extra_properties": [
+            "TemporaryFileSystem=%s:ro" % REVIEW_BASE,
+            "BindReadOnlyPaths=%s" % paths["review"],
+        ],
+        "env": {
+            "PATH": PATH,
+            "HOME": ORACLE_HOME,
+            "CLAUDE_CONFIG_DIR": ORACLE_CLAUDE_DIR,
+            "LANG": "C.UTF-8",
+            "DISABLE_AUTOUPDATER": "1",
+        },
+        "timeout": config["implement_timeout_sec"],
+        "argv": oracle_argv(config["max_budget_usd"]),
+    }
+
+
+def oracle_account_problems(user, shared_gid, group_ids, claude_dir):
+    """What is wrong with the foundry-oracle account; empty when it is sound.
+
+    user is its pwd entry, group_ids all its group IDs, claude_dir the lstat
+    result of its Claude directory (None if missing)."""
+    problems = []
+    if shared_gid in group_ids or user.pw_gid == shared_gid:
+        problems.append("%s must not be in %s" % (ORACLE, SHARED_GROUP))
+    if (
+        claude_dir is None
+        or not stat.S_ISDIR(claude_dir.st_mode)
+        or claude_dir.st_uid != user.pw_uid
+        or stat.S_IMODE(claude_dir.st_mode) != 0o700
+    ):
+        problems.append("%s must be a 0700 directory owned by %s" % (ORACLE_CLAUDE_DIR, ORACLE))
+    return problems
+
+
+# --------------------------------------------------------------------- modes
+
+
+def mode_prepare(run_id, slug, config):
+    load_checks(slug)  # the repository must have a checks file
+    paths = run_paths(run_id)
+    for path in paths.values():
+        require_no_symlinks(path)
+    if os.path.lexists(paths["root"]):
+        raise Refusal("run directory already exists; clean up first", 65)
+    data = sys.stdin.buffer.read(MAX_STDIN + 1)
+    if len(data) > MAX_STDIN:
+        raise Refusal("archive too large", 65)
+    validate_archive(data)
+    agent_uid, _ = ids(AGENT)
+    shared = grp.getgrnam(SHARED_GROUP).gr_gid
+    os.mkdir(paths["root"], 0o711)
+    os.chmod(paths["root"], 0o711)
+    fd = os.open(paths["meta"], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump({"repository": slug, "version": VERSION}, handle)
+    os.mkdir(paths["work"], 0o750)
+    os.chown(paths["work"], agent_uid, shared)
+    # setgid: everything created inside inherits the shared group, so the
+    # checks user can read it (UMask 0027 keeps it group-read-only).
+    os.chmod(paths["work"], 0o2750)
+    code, _, timed_out = run_unit(
+        run_id, "prepare", AGENT, paths["work"], [paths["work"]],
+        {"PATH": PATH, "LANG": "C.UTF-8"}, config["io_timeout_sec"],
+        ["/usr/bin/python3", "-IS", "/usr/local/libexec/foundry-sandbox", "__extract", run_id],
+        stdin_data=data, output_limit=4096,
+    )
+    if timed_out:
+        raise Refusal("prepare timed out", 124)
+    if code != 0:
+        raise Refusal("archive extraction failed", 65)
+
+
+def mode_implement(run_id, config):
+    read_meta(run_id)
+    paths = run_paths(run_id)
+    prompt = sys.stdin.buffer.read(MAX_PROMPT + 1)
+    if not prompt or len(prompt) > MAX_PROMPT:
+        raise Refusal("prompt missing or too large", 65)
+    require_no_symlinks(CLAUDE_DIR)
+    argv = [
+        CLAUDE, "-p",
+        "--output-format", "json", "--verbose",
+        "--restricted", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
+        "--tools", IMPLEMENTER_TOOLS,
+        "--disallowedTools", DISALLOWED_TOOLS,
+        "--permission-mode", "dontAsk",
+        "--settings", IMPLEMENTER_SETTINGS,
+        "--max-budget-usd", str(config["max_budget_usd"]),
+    ]
+    env = {
+        "PATH": PATH,
+        "HOME": AGENT_HOME,
+        "CLAUDE_CONFIG_DIR": CLAUDE_DIR,
+        "LANG": "C.UTF-8",
+        "DISABLE_AUTOUPDATER": "1",
+    }
+    code, out, timed_out = run_unit(
+        run_id, "implement", AGENT, paths["work"], [paths["work"], CLAUDE_DIR],
+        env, config["implement_timeout_sec"], argv, stdin_data=prompt,
+    )
+    sys.stdout.buffer.write(out)
+    sys.stdout.flush()
+    if timed_out:
+        return 124
+    return 0 if code == 0 else 1
+
+
+def mode_check(run_id, config):
+    slug = read_meta(run_id)
+    checks = load_checks(slug)
+    paths = run_paths(run_id)
+    check_uid, check_gid = ids(CHECKER)
+    for key in ("check", "checkhome"):
+        if os.path.lexists(paths[key]):
+            shutil.rmtree(paths[key])
+        os.mkdir(paths[key], 0o700)
+        os.chown(paths[key], check_uid, check_gid)
+        os.chmod(paths[key], 0o700)
+    env = {
+        "PATH": PATH,
+        "HOME": paths["checkhome"],
+        "TMPDIR": "/tmp",
+        "LANG": "C.UTF-8",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    deadline = time.monotonic() + config["check_timeout_sec"]
+    code, _, timed_out = run_unit(
+        run_id, "checkcopy", CHECKER, paths["check"], [paths["check"]], env,
+        config["io_timeout_sec"],
+        ["/usr/bin/python3", "-IS", "/usr/local/libexec/foundry-sandbox", "__copy", run_id],
+        output_limit=4096,
+    )
+    if code != 0 or timed_out:
+        raise Refusal("could not copy the workspace for checks", 70)
+    results = []
+    output = b""
+    for index, check in enumerate(checks):
+        remaining = int(deadline - time.monotonic())
+        if remaining < 1:
+            results.append({"name": check["name"], "argv": check["argv"], "exit": None,
+                            "timed_out": True})
+            continue
+        code, out, timed_out = run_unit(
+            run_id, "check%d" % index, CHECKER, paths["check"],
+            [paths["check"], paths["checkhome"]], env, remaining, check["argv"],
+            output_limit=MAX_CHECK_OUTPUT, merge_stderr=True,
+        )
+        results.append({"name": check["name"], "argv": check["argv"],
+                        "exit": None if timed_out else code, "timed_out": timed_out})
+        output += ("==> %s (exit %s)\n" % (check["name"], "timeout" if timed_out else code)).encode()
+        output += out[-MAX_CHECK_OUTPUT:] + b"\n"
+    report = {"results": results,
+              "output": output[-MAX_CHECK_OUTPUT:].decode("utf-8", "replace")}
+    sys.stdout.write(json.dumps(report))
+    sys.stdout.flush()
+    return 0
+
+
+def mode_snapshot(run_id, config):
+    read_meta(run_id)
+    paths = run_paths(run_id)
+    code, out, timed_out = run_unit(
+        run_id, "snapshot", AGENT, paths["work"], [], {"PATH": PATH, "LANG": "C.UTF-8"},
+        config["io_timeout_sec"],
+        ["/usr/bin/python3", "-IS", "/usr/local/libexec/foundry-sandbox", "__archive", run_id],
+        output_limit=MAX_STDIN,
+    )
+    if timed_out:
+        raise Refusal("snapshot timed out", 124)
+    if code != 0:
+        raise Refusal("snapshot failed", 70)
+    sys.stdout.buffer.write(out)
+    sys.stdout.flush()
+    return 0
+
+
+def mode_cleanup(run_id):
+    paths = run_paths(run_id)
+    require_no_symlinks(paths["root"])
+    if os.path.lexists(paths["root"]):
+        shutil.rmtree(paths["root"])
+    return 0
+
+
+def mode_prepare_review(run_id, slug, config):
+    load_checks(slug)  # the repository must have a checks file
+    paths = review_paths(run_id)
+    require_no_symlinks(REVIEW_BASE)
+    for path in paths.values():
+        require_no_symlinks(path)
+    if os.path.lexists(paths["root"]):
+        raise Refusal("review directory already exists; clean up first", 65)
+    try:
+        base = os.lstat(REVIEW_BASE)
+    except FileNotFoundError:
+        raise Refusal("%s does not exist" % REVIEW_BASE, 70)
+    if not stat.S_ISDIR(base.st_mode) or base.st_uid != 0 or stat.S_IMODE(base.st_mode) != 0o711:
+        raise Refusal("%s must be a root-owned 0711 directory" % REVIEW_BASE, 70)
+    data = sys.stdin.buffer.read(MAX_STDIN + 1)
+    if len(data) > MAX_STDIN:
+        raise Refusal("archive too large", 65)
+    validate_archive(data, review=True)
+    oracle_uid, oracle_gid = ids(ORACLE)
+    os.mkdir(paths["root"], 0o711)
+    os.chmod(paths["root"], 0o711)
+    fd = os.open(paths["meta"], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump({"repository": slug, "version": VERSION}, handle)
+    os.mkdir(paths["review"], 0o700)
+    os.chown(paths["review"], oracle_uid, oracle_gid)
+    os.chmod(paths["review"], 0o700)
+    code, _, timed_out = run_unit(
+        run_id, "extract-review", ORACLE, paths["review"], [paths["review"]],
+        {"PATH": PATH, "LANG": "C.UTF-8"}, config["io_timeout_sec"],
+        ["/usr/bin/python3", "-IS", "/usr/local/libexec/foundry-sandbox", "__extract-review", run_id],
+        stdin_data=data, output_limit=4096,
+    )
+    if timed_out:
+        raise Refusal("prepare-review timed out", 124)
+    if code != 0:
+        raise Refusal("archive extraction failed", 65)
+    # The unit has exited (run_unit stops it), so the tree can no longer
+    # change while root walks it.
+    digest = review_digest(review_tree_files(paths["review"]))
+    sys.stdout.write(digest + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def credential_marker(run_id):
+    """Root's durable record that a review of this run printed a credential.
+
+    It sits beside the review root, not in it, so cleanup-review keeps it, and
+    the review unit's empty tmpfs over the review base hides it from the
+    Oracle. It is never removed by the wrapper: the run has escalated.
+    """
+    return os.path.join(REVIEW_BASE, run_id + ".credential")
+
+
+def record_credential_match(run_id):
+    """Write the marker durably before the exit code reaches the runtime, so a
+    runtime crash before it journals the outcome cannot become a retry."""
+    marker = credential_marker(run_id)
+    require_no_symlinks(marker)
+    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    directory = os.open(REVIEW_BASE, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def mode_review(run_id, config):
+    paths = review_paths(run_id)
+    read_meta(run_id, paths)
+    if not os.path.isdir(paths["review"]):
+        raise Refusal("review copy is missing", 65)
+    prompt = sys.stdin.buffer.read(MAX_PROMPT + 1)
+    if not prompt or len(prompt) > MAX_PROMPT:
+        raise Refusal("prompt missing or too large", 65)
+    # An earlier review of this run printed a credential: report it again and
+    # never start another session (SIP-004 item 3, outcome 1).
+    require_no_symlinks(credential_marker(run_id))
+    if os.path.lexists(credential_marker(run_id)):
+        say("an earlier review of this run found a credential; not starting the Oracle")
+        return EXIT_CREDENTIAL_IN_OUTPUT
+    require_no_symlinks(ORACLE_CLAUDE_DIR)
+    before = read_oracle_credentials()
+    if before is None:
+        raise Refusal("the Oracle has no Claude login", 70)
+    secrets_before = credential_secrets(before)
+    if not secrets_before:
+        raise Refusal("no secret values found in the Oracle's credentials; refusing to run unscanned", 70)
+    secrets_before |= config_secrets(read_oracle_config())
+    spec = review_unit_spec(run_id, config)
+    code, out, timed_out = run_unit(
+        run_id, spec["label"], spec["user"], spec["workdir"], spec["rw_paths"], spec["env"],
+        spec["timeout"], spec["argv"], stdin_data=prompt, ro_paths=spec["ro_paths"],
+        extra_properties=spec["extra_properties"],
+    )
+    after = read_oracle_credentials()
+    secrets_after = credential_secrets(after) if after is not None else set()
+    secrets_after |= config_secrets(read_oracle_config())
+    exit_code, printed = review_outcome(out, code, timed_out, secrets_before, secrets_after)
+    if exit_code == EXIT_CREDENTIAL_IN_OUTPUT:
+        record_credential_match(run_id)
+        say("credential in Oracle output; nothing printed")
+    sys.stdout.buffer.write(printed)
+    sys.stdout.flush()
+    return exit_code
+
+
+def mode_cleanup_review(run_id):
+    paths = review_paths(run_id)
+    require_no_symlinks(paths["root"])
+    if os.path.lexists(paths["root"]):
+        shutil.rmtree(paths["root"])
+    return 0
+
+
+def mode_selftest():
+    config = load_config()
+    for user in (AGENT, CHECKER):
+        ids(user)
+    shared_gid = grp.getgrnam(SHARED_GROUP).gr_gid
+    try:
+        oracle = pwd.getpwnam(ORACLE)
+    except KeyError:
+        raise Refusal("user %s does not exist" % ORACLE, 70)
+    require_no_symlinks(ORACLE_CLAUDE_DIR)
+    try:
+        claude_dir = os.lstat(ORACLE_CLAUDE_DIR)
+    except FileNotFoundError:
+        claude_dir = None
+    problems = oracle_account_problems(
+        oracle, shared_gid, os.getgrouplist(ORACLE, oracle.pw_gid), claude_dir)
+    if problems:
+        raise Refusal("; ".join(problems), 70)
+    # The Oracle's own files must still parse, or every review would refuse.
+    read_oracle_credentials()
+    read_oracle_config()
+    base = os.lstat(BASE)
+    if not stat.S_ISDIR(base.st_mode) or base.st_uid != 0 or stat.S_IMODE(base.st_mode) != 0o711:
+        raise Refusal("%s must be a root-owned 0711 directory" % BASE, 70)
+    claude = os.lstat(CLAUDE)
+    if not stat.S_ISREG(claude.st_mode) or claude.st_uid != 0 or claude.st_mode & 0o022:
+        raise Refusal("%s must be a root-owned regular file" % CLAUDE, 70)
+    digest = hashlib.sha256()
+    with open(CLAUDE, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    checks = {}
+    if os.path.isdir(CHECKS_DIR):
+        for name in sorted(os.listdir(CHECKS_DIR)):
+            if name.endswith(".json") and SLUG.match(name[:-5]):
+                checks[name[:-5]] = [c["name"] for c in load_checks(name[:-5])]
+    sys.stdout.write(json.dumps({
+        "wrapper_version": VERSION,
+        "claude_version": "sha256:" + digest.hexdigest(),
+        "max_budget_usd": config["max_budget_usd"],
+        "checks": checks,
+    }))
+    sys.stdout.flush()
+    return 0
+
+
+# ---------------------------------------------- inner steps (inside a unit)
+
+
+def inner(step, run_id):
+    """Steps that run inside a unit as a sandbox user, never as root."""
+    if os.geteuid() == 0 or not RUN_ID.match(run_id):
+        raise Refusal("internal step refused", 64)
+    user = pwd.getpwuid(os.geteuid()).pw_name
+    paths = run_paths(run_id)
+    if step == "__extract" and user == AGENT:
+        archive = validate_archive(sys.stdin.buffer.read(MAX_STDIN + 1))
+        archive.extractall(paths["work"], filter="data")
+        return 0
+    if step == "__extract-review" and user == ORACLE:
+        archive = validate_archive(sys.stdin.buffer.read(MAX_STDIN + 1), review=True)
+        archive.extractall(review_paths(run_id)["review"], filter="data")
+        return 0
+    if step == "__archive" and user == AGENT:
+        return write_archive(paths["work"])
+    if step == "__copy" and user == CHECKER:
+        return copy_tree(paths["work"], paths["check"])
+    raise Refusal("internal step refused", 64)
+
+
+def write_archive(root):
+    """Tar of the workspace, never following links; links are recorded as such
+    and rejected by the runtime."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:", format=tarfile.PAX_FORMAT) as archive:
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            dirs.sort()
+            for name in sorted(dirs + files):
+                full = os.path.join(directory, name)
+                relative = os.path.relpath(full, root)
+                info = archive.gettarinfo(full, arcname=relative)
+                info.uid = info.gid = 0
+                info.uname = info.gname = ""
+                info.mtime = 0
+                if info.isfile():
+                    with open(full, "rb") as handle:
+                        archive.addfile(info, handle)
+                else:
+                    archive.addfile(info)
+    sys.stdout.buffer.write(buffer.getvalue())
+    sys.stdout.flush()
+    return 0
+
+
+def copy_tree(source, target):
+    """Copy regular files and directories only; links and special files are
+    skipped, never dereferenced."""
+    for directory, dirs, files in os.walk(source, followlinks=False):
+        relative = os.path.relpath(directory, source)
+        destination = target if relative == "." else os.path.join(target, relative)
+        if relative != ".":
+            os.mkdir(destination, 0o700)
+        for name in list(dirs):
+            if os.path.islink(os.path.join(directory, name)):
+                dirs.remove(name)
+        for name in files:
+            path = os.path.join(directory, name)
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as src, open(os.path.join(destination, name), "xb") as dst:
+                shutil.copyfileobj(src, dst)
+            os.chmod(os.path.join(destination, name), 0o700 if info.st_mode & 0o100 else 0o600)
+    return 0
+
+
+# ---------------------------------------------------------------------- main
+
+
+def main(argv):
+    if argv and argv[0].startswith("__"):
+        if len(argv) != 2:
+            raise Refusal("internal step refused", 64)
+        return inner(argv[0], argv[1])
+    mode, run_id, slug = parse_arguments(argv)
+    if os.geteuid() != 0:
+        raise Refusal("must run as root through sudo", 64)
+    os.umask(0o077)
+    if mode == "selftest":
+        return mode_selftest()
+    config = load_config()
+    require_no_symlinks(BASE)
+    # Every mode first stops this run's orphaned units: implementer, check and
+    # review units all share the foundry-sbx-<run-id>- prefix.
+    stop_run_units(run_id)
+    lock = acquire_lock(run_id)
+    try:
+        if mode == "prepare":
+            mode_prepare(run_id, slug, config)
+            return 0
+        if mode == "implement":
+            return mode_implement(run_id, config)
+        if mode == "check":
+            return mode_check(run_id, config)
+        if mode == "snapshot":
+            return mode_snapshot(run_id, config)
+        if mode == "prepare-review":
+            return mode_prepare_review(run_id, slug, config)
+        if mode == "review":
+            return mode_review(run_id, config)
+        if mode == "cleanup-review":
+            return mode_cleanup_review(run_id)
+        return mode_cleanup(run_id)
+    finally:
+        try:
+            stop_run_units(run_id)
+            sweep_shared_memory()
+        finally:
+            os.close(lock)
+
+
+def terminate(signum, _frame):
+    """Turn SIGTERM/SIGHUP/SIGINT into an orderly exit, so the cleanup in
+    main()'s finally block (stop this run's units) always runs."""
+    raise SystemExit(128 + signum)
+
+
+if __name__ == "__main__":
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, terminate)
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Refusal as refusal:
+        say(str(refusal))
+        sys.exit(refusal.code)
+    except Exception as error:  # never print a traceback with paths or data
+        say("internal error: %s" % type(error).__name__)
+        sys.exit(70)
