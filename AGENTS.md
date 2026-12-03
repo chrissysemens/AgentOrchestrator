@@ -1,4 +1,4 @@
-# Agent Foundry — Universal Agent Contract
+# Agent Orchestrator — Universal Agent Contract
 
 ## Authority
 

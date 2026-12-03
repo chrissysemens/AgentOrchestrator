@@ -1,15 +1,15 @@
 # Planning CLI
 
-Agent Foundry takes a real GitHub issue through supervised clarification ("Grill Me") and produce a versioned Software Implementation Plan (SIP), using **Claude Code** as the planner. SIP approval goes through the existing verified-evidence boundary.
+Agent Orchestrator takes a real GitHub issue through supervised clarification ("Grill Me") and produce a versioned Software Implementation Plan (SIP), using **Claude Code** as the planner. SIP approval goes through the existing verified-evidence boundary.
 
-**Planning stops at approval.** Nothing is implemented until the operator runs `implement` on a verified APPROVED run: an isolated implementer, configured checks, a push to `foundry/<run-id>` and one draft pull request. See [IMPLEMENTATION-OPERATIONS.md](IMPLEMENTATION-OPERATIONS.md). From the draft PR, `review` reads CI, runs the independent Oracle and repairs on REJECT, and `accept` records the owner's ACCEPT comment (see [ORACLE-OPERATIONS.md](ORACLE-OPERATIONS.md)). Foundry never merges.
+**Planning stops at approval.** Nothing is implemented until the operator runs `implement` on a verified APPROVED run: an isolated implementer, configured checks, a push to `foundry/<run-id>` and one draft pull request. See [IMPLEMENTATION-OPERATIONS.md](IMPLEMENTATION-OPERATIONS.md). From the draft PR, `review` reads CI, runs the independent Oracle and repairs on REJECT, and `accept` records the owner's ACCEPT comment (see [ORACLE-OPERATIONS.md](ORACLE-OPERATIONS.md)). The Orchestrator never merges.
 
-## Where Foundry runs
+## Where the Orchestrator runs
 
-| Host                        | Status                                                                                                       |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| **Linux (Ubuntu, Node 24)** | **Supported operator host** for the complete workflow, prepared as in [ONBOARDING.md](ONBOARDING.md).        |
-| **macOS**                   | Planning only. Claude Code reads its login from the Keychain, which needs `USER`; Foundry passes it through. |
+| Host                        | Status                                                                                                                |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| **Linux (Ubuntu, Node 24)** | **Supported operator host** for the complete workflow, prepared as in [ONBOARDING.md](ONBOARDING.md).                 |
+| **macOS**                   | Planning only. Claude Code reads its login from the Keychain, which needs `USER`; the Orchestrator passes it through. |
 
 On macOS only preflight and planning (`start`, `answer`, `resume`, `status`) were verified. Approval capture, implementation, review and acceptance need the Linux host described in [ONBOARDING.md](ONBOARDING.md); the complete MVP workflow is not supported on macOS.
 
@@ -97,7 +97,7 @@ The subprocess runs in the target checkout, with a minimal environment (`PATH`, 
 - cancelled
 - unavailable
 
-A failed round records nothing. Fix the cause, then run `resume`. Foundry never switches provider or authentication method.
+A failed round records nothing. Fix the cause, then run `resume`. The Orchestrator never switches provider or authentication method.
 
 **CLI permissions are not an OS security boundary.** Run the planner as a user that cannot write anywhere sensitive.
 

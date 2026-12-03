@@ -1,9 +1,9 @@
 # Onboarding
 
-How to set up a host for Agent Foundry once (Part A), then add a repository (Part B). Each step names who does it:
+How to set up a host for Agent Orchestrator once (Part A), then add a repository (Part B). Each step names who does it:
 
 - **owner**: the repository owner and host administrator. Only the owner creates or changes credentials, security settings, infrastructure and merges.
-- **operator**: the unprivileged runtime user who runs the Foundry CLI.
+- **operator**: the unprivileged runtime user who runs the Orchestrator CLI.
 
 **Names used in these docs.** Replace them with your own:
 
@@ -14,7 +14,7 @@ How to set up a host for Agent Foundry once (Part A), then add a repository (Par
 | `OWNER/REPO`, `OWNER__REPO`            | a target repository, and the same name joined by two underscores |
 | `your-machine-user`, `MACHINE_USER_ID` | the machine user's GitHub login and numeric ID                   |
 | `APPROVER_ID`                          | the owner's GitHub numeric ID (`gh api users/<login> --jq .id`)  |
-| `OWNER/AGENT-FOUNDRY-REPO`             | this repository, wherever you cloned it from                     |
+| `OWNER/AGENT-ORCHESTRATOR-REPO`        | this repository, wherever you cloned it from                     |
 
 The fixed service accounts (`foundry-signer`, `foundry-agent`, `foundry-check`, `foundry-oracle` and the groups `foundry-approvals` and `foundry-sbx`) are real names: the wrapper and the runtime expect them.
 
@@ -68,7 +68,7 @@ Do these for each repository, in order. Replace `OWNER/REPO` with the repository
 
 **B3 (owner): read-only workflow token.** Settings → Actions → General → Workflow permissions → **Read repository contents and packages permissions**; leave "Allow GitHub Actions to create and approve pull requests" unticked.
 
-**B4 (owner): a CI workflow Foundry can trust.** Foundry reads CI only from the workflow files and jobs named in `implementation.required_checks`, and audits **every** workflow file in `.github/workflows/` at the implementation's recorded base and at the current base tip (`src/workflow-audit.ts`). The machine user cannot add workflow files (its token deliberately has no `workflow` scope), so the owner commits them.
+**B4 (owner): a CI workflow the Orchestrator can trust.** The Orchestrator reads CI only from the workflow files and jobs named in `implementation.required_checks`, and audits **every** workflow file in `.github/workflows/` at the implementation's recorded base and at the current base tip (`src/workflow-audit.ts`). The machine user cannot add workflow files (its token deliberately has no `workflow` scope), so the owner commits them.
 
 Every workflow file must:
 
@@ -134,11 +134,11 @@ git -C "$DIR" remote get-url origin                       # must be https://gith
 grep -rFqf ~/.config/foundry/runtime-token "$DIR"; echo "token in checkout: exit $? (1 = not found; 2 = scan failed)"
 ```
 
-Foundry's own Git calls (the base fetch in `implement`, push, ls-remote) pass their credentials per command and override `credential.helper`.
+The Orchestrator's own Git calls (the base fetch in `implement`, push, ls-remote) pass their credentials per command and override `credential.helper`.
 
 **B8 (operator): the configuration.** Copy [`foundry.config.example.json`](../foundry.config.example.json) to a file outside the checkout and fill it in. Its placeholders (`OWNER/REPO`, `OPERATOR`, `MACHINE-USER`, and `0` for the numeric IDs) must all be replaced: `init` rejects the zeros. The state directory (`state_dir`) is created by `init`; it is per repository, so it is not part of Part A. It holds paths and identities only, never secrets. `state_dir` must be outside the checkout and should be one per repository. Each `implementation.required_checks` entry is `{ "name": <check name>, "workflow": <workflow file path> }` and must match B4. `implementation.max_budget_usd` must equal `/etc/foundry/sandbox.json`. Field reference: [Planning CLI](PLANNING-CLI.md#configure-a-target-repository), [Approval operations §6](APPROVAL-OPERATIONS.md#6-runtime-configuration), [Implementation operations §4](IMPLEMENTATION-OPERATIONS.md#4-runtime-configuration-operator), [Oracle operations §4](ORACLE-OPERATIONS.md#4-configuration-operator).
 
-**B9 (operator): check it.** From the Foundry repository:
+**B9 (operator): check it.** From the Orchestrator repository:
 
 ```sh
 sudo -n /usr/local/libexec/foundry-sandbox selftest      # lists OWNER__REPO under "checks"
